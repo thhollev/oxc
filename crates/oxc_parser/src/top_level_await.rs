@@ -47,12 +47,12 @@
 //! * Some errors are reported only at the end of parsing: the deferred errors of whichever of a
 //!   module or a script the source turns out to be, and the remaining `cover_initialized_name`s.
 
-use std::{mem, ops::Range, vec};
+use std::{iter::Peekable, mem, ops::Range, vec};
 
 use oxc_allocator::{ArenaVec, GetAllocator};
 use oxc_ast::ast::{Comment, Statement};
 use oxc_span::{GetSpan, Span};
-use oxc_syntax::module_record::DynamicImport;
+use oxc_syntax::{module_record::DynamicImport, node::NodeId};
 
 use crate::{
     ParserConfig as Config, ParserImpl, StatementContext, config::LexerConfig,
@@ -108,6 +108,8 @@ struct OriginalOutput<'a> {
     statements: Original<Statement<'a>>,
     tokens: Original<Token>,
     comments: Original<Comment>,
+    /// Indices in the first parse's comments of those following a comma, from `comments` on.
+    comma_comments: Peekable<vec::IntoIter<u32>>,
     irregular_whitespaces: Original<Span>,
     errors: Original<ParserDiagnostic<'a>>,
     lexer_errors: Original<ParserDiagnostic<'a>>,
@@ -408,6 +410,9 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         index: usize,
     ) {
         statements.truncate(index);
+        // Comments after the previous token were assigned after the checkpoint, as were the nodes
+        // after it, which are discarded
+        self.unassign_comments(Span::new(checkpoint.parser.prev_token_end(), u32::MAX));
         self.rewind(checkpoint.parser);
         self.lexer.deferred_module_errors.truncate(checkpoint.deferred_module_errors_len);
         self.deferred_script_errors.truncate(checkpoint.deferred_script_errors_len);
@@ -534,11 +539,23 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             .comments
             .partition_point(|comment| comment.span.start < first.parser.prev_token_end());
         let comments = trivia.comments.split_off(comments_start);
-        for comment in &comments[..lexer.comments_len() - comments_start] {
+        let (leading_comments, later_comments) =
+            comments.split_at(lexer.comments_len() - comments_start);
+        for comment in leading_comments {
             trivia.comments.push(comment.clone());
         }
+        #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+        let later_assigned_comments =
+            later_comments.iter().filter(|comment| comment.node_id.get() != NodeId::ROOT).count()
+                as u32;
+        let comma_comments_start =
+            trivia.comma_comments.partition_point(|&index| (index as usize) < lexer.comments_len());
+        let comma_comments = trivia.comma_comments.split_off(comma_comments_start);
         let irregular_whitespaces =
             trivia.irregular_whitespaces.split_off(lexer.irregular_whitespaces_len());
+        self.assigned_comments -= later_assigned_comments;
+        // Only parsing the statement assigns the comments before it
+        self.unassign_comments(Span::new(first.parser.prev_token_end(), u32::MAX));
 
         let (declarations, dynamic_imports, import_metas) = self.take_module_record(first);
 
@@ -549,6 +566,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             ),
             tokens: Original::new(tokens, token_index),
             comments: Original::new(comments, comments_start),
+            comma_comments: comma_comments.into_iter().peekable(),
             irregular_whitespaces: Original::new(
                 irregular_whitespaces,
                 lexer.irregular_whitespaces_len(),
@@ -625,9 +643,31 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             .take(from_lexer.comments_len() - leading_comments..to_lexer.comments_len());
         for (comment, original) in trivia.comments[comments_start..].iter_mut().zip(&mut comments) {
             debug_assert_eq!(comment.span, original.span);
+            if comment.node_id.get() != NodeId::ROOT {
+                self.assigned_comments -= 1;
+            }
             *comment = original;
+            if comment.node_id.get() != NodeId::ROOT {
+                self.assigned_comments += 1;
+            }
+        }
+        let comments_len = trivia.comments.len();
+        while let Some(&index) = original.comma_comments.peek()
+            && (index as usize) < to_lexer.comments_len()
+        {
+            original.comma_comments.next();
+            if let Some(offset) = (index as usize).checked_sub(from_lexer.comments_len()) {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "Comment counts fit within u32"
+                )]
+                trivia.comma_comments.push((comments_len + offset) as u32);
+            }
         }
         for comment in comments {
+            if comment.node_id.get() != NodeId::ROOT {
+                self.assigned_comments += 1;
+            }
             trivia.comments.push(comment);
         }
         trivia.irregular_whitespaces.extend(

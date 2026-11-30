@@ -782,7 +782,8 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         let argument = if self.eat(Kind::Semicolon) || self.can_insert_semicolon() {
             None
         } else {
-            let expr = self.context_add(Context::In, ParserImpl::parse_expr);
+            let expr =
+                self.parse_after_delimiter(|p| p.context_add(Context::In, ParserImpl::parse_expr));
             self.asi();
             Some(expr)
         };
@@ -845,7 +846,8 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             }
             Kind::Case => {
                 self.bump_any();
-                let expression = self.parse_expr();
+                let expression = self.parse_after_delimiter(Self::parse_expr);
+                self.attach_comments_before_token(&expression);
                 Some(expression)
             }
             _ => {

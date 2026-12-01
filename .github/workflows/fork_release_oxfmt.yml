@@ -1,0 +1,110 @@
+# Fork-only: publish oxfmt with unmerged changes as `@<scope>/oxfmt` until they ship upstream.
+# Push a tag `oxfmt-fork-v<version>` (e.g. `oxfmt-fork-v0.81.0-sort-attributes.1`) to release.
+# Needs the `NPM_TOKEN` secret; `vars.NPM_SCOPE` overrides the scope (default: the repository owner).
+name: Fork Release Oxfmt
+
+on:
+  push:
+    tags:
+      - "oxfmt-fork-v*"
+
+permissions: {}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-15-intel # arm64 hosted runners are capacity-constrained; cross-compile from Intel
+            target: aarch64-apple-darwin
+            build: pnpm run build-napi-release --target aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            build: pnpm run build-napi-release --target x86_64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            build: pnpm run build-napi-release --target x86_64-unknown-linux-gnu --use-napi-cross
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            build: pnpm run build-napi-release --target aarch64-unknown-linux-gnu --use-napi-cross
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            build: pnpm run build-napi-release --target x86_64-unknown-linux-musl -x
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            build: pnpm run build-napi-release --target aarch64-unknown-linux-musl -x
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    env:
+      TARGET_CC: clang # for mimalloc
+    steps:
+      - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
+
+      - uses: oxc-project/setup-node@f46a72f95efdc55273fcd042d61c84e723b2892c # v1.4.1
+
+      - uses: goto-bus-stop/setup-zig@abea47f85e598557f500fa1fd2ab7464fcb39406 # v2.2.1
+        if: ${{ contains(matrix.target, 'musl') }}
+        with:
+          version: 0.13.0
+
+      - run: rustup target add ${{ matrix.target }}
+
+      - name: Build oxfmt for node.js
+        working-directory: apps/oxfmt
+        run: ${{ matrix.build }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          if-no-files-found: error
+          name: oxfmt-bindings-${{ matrix.target }}
+          path: apps/oxfmt/src-js/*.node
+
+  publish:
+    name: Publish @${{ vars.NPM_SCOPE || github.repository_owner }}/oxfmt
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      SCOPE: ${{ vars.NPM_SCOPE || github.repository_owner }}
+      TAG: ${{ github.ref_name }}
+      package_path: npm/oxfmt
+      npm_dir: npm/oxfmt-release
+    steps:
+      - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          pattern: oxfmt-bindings-*
+
+      - uses: oxc-project/setup-node@f46a72f95efdc55273fcd042d61c84e723b2892c # v1.4.1
+
+      - name: Rename the packages to the scope and the tag's version
+        run: node .github/scripts/fork-release-oxfmt.mjs
+
+      - name: Generate oxfmt JS build
+        working-directory: apps/oxfmt
+        run: pnpm run build-js
+
+      - run: mkdir -p ${npm_dir}
+
+      - run: pnpm napi create-npm-dirs --package-json-path ${package_path}/package.json --npm-dir ${npm_dir}
+
+      - run: pnpm napi artifacts --package-json-path ${package_path}/package.json --build-output-dir apps/oxfmt/src-js --npm-dir ${npm_dir}
+
+      - run: cp -r apps/oxfmt/dist ${package_path}/dist
+
+      - name: Publish
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          # setup-node points NPM_CONFIG_USERCONFIG at its own file; a prerelease version needs an explicit dist-tag
+          printf '//registry.npmjs.org/:_authToken=%s\naccess=public\ntag=latest\n' "$NPM_TOKEN" > "${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
+          # Publishes the binding packages and adds them to the main package's `optionalDependencies`
+          pnpm napi pre-publish --no-gh-release -t npm --package-json-path ${package_path}/package.json --npm-dir ${npm_dir}
+          node .github/scripts/wait-for-npm-packages.mts ${npm_dir}/*
+          pnpm publish ${package_path}/ --access public --tag latest --no-git-checks
